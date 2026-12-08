@@ -64,6 +64,102 @@ local function list_unknown_types(cmd)
   vim.notify(head .. ":\n" .. (#out > 0 and table.concat(out, "\n") or "  none"))
 end
 
+-- Effort of the chat last shown in the Agents tab, for the footer. agent-ide does not track
+-- effort: Claude Code stamps it on every assistant record, and `/effort` leaves a local_command.
+local effort = { session = nil, cache = {} }
+local EFFORT_TAIL = 256 * 1024
+
+local function effort_of_record(line)
+  if not line:find('effort', 1, true) then
+    return nil
+  end
+  local ok, r = pcall(vim.json.decode, line)
+  if not ok or type(r) ~= "table" then
+    return nil
+  end
+  if r.type == "assistant" and not r.isSidechain and type(r.effort) == "string" then
+    return r.effort
+  end
+  local run = r.type == "system" and r.subtype == "local_command" and r.commandRun
+  if type(run) == "table" and run.command == "effort" and type(run.args) == "string" and run.args ~= "" then
+    return run.args
+  end
+end
+
+local function effort_from_transcript(path)
+  local st = path and vim.uv.fs_stat(path)
+  if not st then
+    return nil
+  end
+  local c = effort.cache[path]
+  if c and c.size == st.size then
+    return c.value
+  end
+  local value = c and c.value
+  local f = io.open(path, "rb")
+  if f then
+    f:seek("set", math.max(0, st.size - EFFORT_TAIL))
+    local lines = vim.split(f:read("*a") or "", "\n", { plain = true })
+    f:close()
+    -- the first line of a cut tail is partial; a record past the tail keeps the cached value
+    for i = #lines, (st.size > EFFORT_TAIL and 2 or 1), -1 do
+      local v = effort_of_record(lines[i])
+      if v then
+        value = v
+        break
+      end
+    end
+  end
+  effort.cache[path] = { size = st.size, value = value }
+  return value
+end
+
+-- New sessions: `--effort` in claude.cmd, else ~/.claude/settings.json.
+local function default_effort()
+  local cmd = require("agent-ide.config").get().claude.cmd or {}
+  for i, a in ipairs(cmd) do
+    if a == "--effort" and cmd[i + 1] then
+      return cmd[i + 1]
+    end
+  end
+  local ok, s = pcall(function()
+    return vim.json.decode(table.concat(vim.fn.readfile(vim.fn.expand("~/.claude/settings.json")), "\n"))
+  end)
+  if not ok or type(s) ~= "table" then
+    return nil
+  end
+  if type(s.effortLevel) == "string" then
+    return s.effortLevel
+  end
+  local found
+  for _, m in pairs(type(s.modelSettings) == "table" and s.modelSettings or {}) do
+    if type(m) == "table" and type(m.effortLevel) == "string" then
+      if found and found ~= m.effortLevel then
+        return nil
+      end
+      found = m.effortLevel
+    end
+  end
+  return found
+end
+
+local function effort_text()
+  local current = require("agent-ide.ui.chat").current()
+  if current then
+    effort.session = current
+  end
+  local s = effort.session
+  if not s then
+    return ""
+  end
+  local v = effort_from_transcript(s.path)
+  if v then
+    return "effort " .. v
+  end
+  local d = default_effort()
+  return d and ("effort " .. d .. " (default)") or ""
+end
+
 return {
   {
     "ssp-data/agent-ide.nvim",
@@ -100,6 +196,9 @@ return {
       -- <leader>aa stays CopilotChat's (LazyVim ai.copilot-chat extra).
       keys = { toggle = "<leader>ai" },
       sound = vim.fn.has("wsl") == 1 and { cmd = wsl_chime } or nil,
+      -- `claude -p` is an sdk-cli entrypoint, which caveman's SessionStart hook starts as manual (off);
+      -- the env var opts these sessions back in.
+      claude = { cmd = { "env", "CAVEMAN_DEFAULT_MODE=caveman", "claude" } },
     },
   },
 
@@ -177,6 +276,25 @@ return {
             return nil
           end
           local hl = vim.api.nvim_get_hl(0, { name = require("agent-ide").statusline_hl(), link = false })
+          return hl.fg and { fg = ("#%06x"):format(hl.fg) } or nil
+        end,
+      })
+      -- right of the quota windows: the effort of the chat last shown in the Agents tab
+      table.insert(opts.sections.lualine_x, 2, {
+        function()
+          local ok, text = pcall(effort_text)
+          return ok and text or ""
+        end,
+        cond = function()
+          return package.loaded["agent-ide"] ~= nil
+        end,
+        color = function()
+          if not package.loaded["agent-ide"] then
+            return nil
+          end
+          local ok, text = pcall(effort_text)
+          local hot = ok and (text:find("max", 1, true) or text:find("xhigh", 1, true))
+          local hl = vim.api.nvim_get_hl(0, { name = hot and "DiagnosticWarn" or "Comment", link = false })
           return hl.fg and { fg = ("#%06x"):format(hl.fg) } or nil
         end,
       })
