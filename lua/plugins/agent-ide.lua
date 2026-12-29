@@ -160,6 +160,179 @@ local function effort_text()
   return d and ("effort " .. d .. " (default)") or ""
 end
 
+-- Visual `D` in the drawer: delete every selected session after one confirm. The plugin's `D`
+-- takes one row; each selected row still goes through its checks and move (ui/delete.lua `run`).
+local function with_patches(patches, fn)
+  local saved = {}
+  for i, p in ipairs(patches) do
+    saved[i] = p[1][p[2]]
+    p[1][p[2]] = p[3]
+  end
+  local ok, err = pcall(fn)
+  for i, p in ipairs(patches) do
+    p[1][p[2]] = saved[i]
+  end
+  if not ok then
+    error(err, 0)
+  end
+end
+
+local function session_label(node)
+  local m, p = node.session, node.project or {}
+  local age = m.activity and require("agent-ide.ui.tree").ago(m.activity, os.time()) or "?"
+  local title = (m.title or m.id):gsub("[\r\n]+", " ")
+  return ("%s · %s · %s"):format(title, p.name or "?", age)
+end
+
+local function delete_sessions(nodes)
+  if #nodes == 0 then
+    return
+  end
+  local del, live = require("agent-ide.ui.delete"), require("agent-ide.live")
+  local WARN, INFO = vim.log.levels.WARN, vim.log.levels.INFO
+  local current, notes, show = nil, {}, vim.notify
+  -- run() reports through vim.notify: keep each row's warning for one summary
+  local function capture(msg, level, o)
+    if current and type(msg) == "string" and msg:find("^Agent%-IDE: ") then
+      if (level or INFO) >= WARN then
+        notes[current] = msg:gsub("^Agent%-IDE: ", "")
+      end
+      return
+    end
+    return show(msg, level, o)
+  end
+  local function list(ns, why)
+    local out = {}
+    for i, node in ipairs(ns) do
+      if i > 15 then
+        out[#out + 1] = ("… and %d more"):format(#ns - 15)
+        break
+      end
+      out[#out + 1] = session_label(node) .. (why and (" — " .. (notes[node] or "refused")) or "")
+    end
+    return table.concat(out, "\n")
+  end
+
+  -- Dry pass: a row whose run() reaches its confirm passed every local check; Cancel there touches nothing.
+  local eligible, skipped, reached = {}, {}, false
+  local function reach()
+    reached = true
+    return 2
+  end
+  with_patches({ { vim.fn, "confirm", reach }, { vim, "notify", capture } }, function()
+    for _, node in ipairs(nodes) do
+      current, reached = node, false
+      local ok, err = pcall(del.run, node, function() end)
+      if not ok then
+        notes[node] = tostring(err)
+      end
+      table.insert(reached and eligible or skipped, node)
+    end
+    current = nil
+  end)
+  if #eligible == 0 then
+    return show("Agent-IDE: none of the selected sessions can be deleted:\n" .. list(skipped, true), WARN)
+  end
+  local msg = ("Move %d session(s) to the plugin's trash? Claude will no longer list them.\n\n%s"):format(
+    #eligible,
+    list(eligible)
+  )
+  if #skipped > 0 then
+    msg = msg .. ("\n\nSkipped (%d):\n%s"):format(#skipped, list(skipped, true))
+  end
+  if vim.fn.confirm(msg, "&Move to trash\n&Cancel", 2) ~= 1 then
+    return
+  end
+
+  -- One fresh `claude agents --json` answers every row; run() alone would start one per row.
+  local parked, moved = {}, {}
+  local function park(_, cb)
+    parked[#parked + 1] = { node = current, cb = cb }
+  end
+  local function yes()
+    return 1
+  end
+  with_patches({
+    { vim.fn, "confirm", yes },
+    { live, "query", park },
+    { vim, "notify", capture },
+  }, function()
+    for _, node in ipairs(eligible) do
+      current = node
+      local ok, err = pcall(del.run, node, function()
+        moved[#moved + 1] = node
+      end)
+      if not ok then
+        notes[node] = tostring(err)
+      end
+    end
+    current = nil
+  end)
+
+  local function finish()
+    local gone = {}
+    for _, node in ipairs(moved) do
+      gone[node.session.id] = true
+    end
+    local drawer = require("agent-ide.ui.drawer")
+    for _, p in ipairs(drawer.state().projects) do
+      p.sessions = vim.tbl_filter(function(s)
+        return not gone[s.id]
+      end, p.sessions)
+    end
+    drawer.refresh()
+    drawer.rescan()
+    local problems = vim.tbl_filter(function(node)
+      return notes[node] ~= nil
+    end, nodes)
+    local text = ("Agent-IDE: moved %d session(s) to the trash (:AgentsTrash to restore)"):format(#moved)
+    if #problems > 0 then
+      text = text .. ("\n\n%d not deleted or not fully removed:\n%s"):format(#problems, list(problems, true))
+    end
+    vim.notify(text, #problems > 0 and WARN or INFO)
+  end
+
+  if #parked == 0 then
+    return finish()
+  end
+  local cfg = require("agent-ide.config").get()
+  live.query({ cmd = cfg.live.cmd, interval_ms = cfg.live.interval_ms }, function(ok, reason)
+    show = vim.notify
+    with_patches({ { vim, "notify", capture } }, function()
+      for _, e in ipairs(parked) do
+        current = e.node
+        local pok, err = pcall(e.cb, ok, reason)
+        if not pok then
+          notes[e.node] = tostring(err)
+        end
+      end
+      current = nil
+    end)
+    finish()
+  end)
+end
+
+local function map_bulk_delete(buf)
+  local config = require("agent-ide.config")
+  local keys = config.get().keys
+  local drawer_keys = type(keys) == "table" and type(keys.drawer) == "table" and keys.drawer
+    or config.defaults().keys.drawer
+  for _, lhs in ipairs(require("agent-ide.util.keys").list(drawer_keys.delete)) do
+    vim.keymap.set("x", lhs, function()
+      local nodes = require("agent-ide.ui.drawer").state().nodes
+      local a, b = vim.fn.line("v"), vim.fn.line(".")
+      local picked = {}
+      for row = math.min(a, b), math.max(a, b) do
+        if nodes[row] and nodes[row].type == "session" then
+          picked[#picked + 1] = nodes[row]
+        end
+      end
+      vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+      delete_sessions(picked)
+    end, { buffer = buf, silent = true, desc = "Agent-IDE drawer: delete the selected sessions" })
+  end
+end
+
 return {
   {
     "ssp-data/agent-ide.nvim",
@@ -169,6 +342,14 @@ return {
       vim.api.nvim_create_user_command("AgentsUnknownTypes", list_unknown_types, {
         nargs = "?",
         desc = "Agent-IDE: count the record types the transcript parser shows as unknown",
+      })
+      -- the drawer is the only buffer with this filetype (ui/drawer.lua `ensure_buf`)
+      vim.api.nvim_create_autocmd("FileType", {
+        group = vim.api.nvim_create_augroup("agent-ide-bulk-delete", { clear = true }),
+        pattern = "agent-ide",
+        callback = function(ev)
+          map_bulk_delete(ev.buf)
+        end,
       })
     end,
     -- No `build = "make helper"`: it needs cargo, and without it the plugin uses its Lua backend.
